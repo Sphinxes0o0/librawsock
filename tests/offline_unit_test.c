@@ -63,6 +63,25 @@ static void test_addr_helpers(void) {
     assert(memcmp(v6, v6_roundtrip, sizeof(v6)) == 0);
 }
 
+/* Reproducible address round trips, including compressed runs of IPv6 zeros. */
+static void test_address_roundtrips(void) {
+    uint32_t seed = 42;
+    uint8_t original[16], restored[16];
+    char text[INET6_ADDRSTRLEN];
+    for (unsigned i = 0; i < 1024; ++i) {
+        const int family = (i % 2) ? AF_INET6 : AF_INET;
+        const size_t width = family == AF_INET6 ? 16 : 4;
+        for (size_t j = 0; j < width; ++j) {
+            seed = seed * 1664525u + 1013904223u;
+            original[j] = (uint8_t)(seed >> 24);
+        }
+        if (family == AF_INET6) memset(original, 0, 2 * ((i / 2) % 9));
+        assert(rawsock_ntop(original, family, text, sizeof text) == 0);
+        assert(rawsock_pton(text, family, restored, width) == 0);
+        assert(memcmp(original, restored, width) == 0);
+    }
+}
+
 static void test_parse_ip4_and_l4(void) {
     static const uint8_t pkt[40] = {
         0x45, 0x00, 0x00, 0x28, 0x12, 0x34, 0x40, 0x00,
@@ -211,6 +230,7 @@ int main(void) {
     test_invalid_open_sets_global_error();
     test_timeout_updates();
     test_addr_helpers();
+    test_address_roundtrips();
     test_parse_ip4_and_l4();
     test_checksums();
     test_parse_ip6();

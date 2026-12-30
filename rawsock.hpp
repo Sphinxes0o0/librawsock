@@ -148,6 +148,19 @@ public:
     rawsock_err_t last_err() const { return rawsock_last_err(s_); }
     int last_errno() const { return rawsock_last_errno(s_); }
 
+    /// Snapshot of the per-handle I/O counters (all zero while the socket is closed)
+    rawsock_stats_t stats() const noexcept {
+        rawsock_stats_t st;
+        std::memset(&st, 0, sizeof(st));
+        if (s_) rawsock_stats_snapshot(s_, &st);
+        return st;
+    }
+
+    /// Zero the per-handle I/O counters (no-op while the socket is closed)
+    void reset_stats() noexcept {
+        if (s_) rawsock_stats_reset(s_);
+    }
+
 private:
     rawsock_t* s_;
 };
@@ -155,6 +168,9 @@ private:
 // ─── Utility ─────────────────────────────────────────────────────────────────
 
 inline bool has_caps() noexcept { return rawsock_has_caps(); }
+
+/// Library version as "MAJOR.MINOR.PATCH"
+inline const char* version() noexcept { return rawsock_version(); }
 
 /// Parse IPv4 header (throws on failure)
 inline void parse_ip4(const void* data, size_t len, rawsock_ip4_t& out,

@@ -1,6 +1,6 @@
 /**
  * @file rawsock.h
- * @brief Raw Socket Library — Single Header, Refactored v2.0
+ * @brief Raw Socket Library — Single Header
  * @author Sphinxes0o0
  *
  * Usage:
@@ -28,6 +28,15 @@ extern "C" {
 #include <unistd.h>
 #include <stdlib.h>
 
+/* ───────────────  Version  ─────────────── */
+#define RAWSOCK_VERSION_MAJOR  0
+#define RAWSOCK_VERSION_MINOR  3
+#define RAWSOCK_VERSION_PATCH  0
+#define RAWSOCK_VERSION_STRING "0.3.0"
+/* Monotonic integer form: 0.3.0 -> 300 */
+#define RAWSOCK_VERSION \
+    (RAWSOCK_VERSION_MAJOR * 10000 + RAWSOCK_VERSION_MINOR * 100 + RAWSOCK_VERSION_PATCH)
+
 /* ───────────────  Constants  ─────────────── */
 #define RAWSOCK_MAX_PACKET  65535
 #define RAWSOCK_IP4_HLEN    20
@@ -51,6 +60,21 @@ typedef enum {
     RSE_SYS,        /* other system error */
 } rawsock_err_t;
 
+/* ───────────────  Per-handle I/O counters  ─────────────── */
+/* Plain bookkeeping updated by rawsock_send / rawsock_recv / rawsock_recv_auto.
+ * Counting never changes what those calls do: exactly one call produces exactly
+ * one outcome increment. Not synchronised — treat a handle as single-threaded,
+ * exactly like the rest of this library. */
+typedef struct {
+    uint64_t send_ok;     /* rawsock_send calls that succeeded                  */
+    uint64_t recv_ok;     /* rawsock_recv + rawsock_recv_auto calls that passed */
+    uint64_t bytes_sent;  /* bytes accepted by successful sends                 */
+    uint64_t bytes_recv;  /* bytes returned by successful receives              */
+    uint64_t send_fail;   /* rawsock_send calls that returned -1                */
+    uint64_t recv_fail;   /* rawsock_recv / rawsock_recv_auto that returned -1  */
+    uint64_t timeouts;    /* failed calls whose error was RSE_TIMEOUT           */
+} rawsock_stats_t;
+
 /* ───────────────  Handle (opaque but struct visible for inline close)  ─────────────── */
 typedef struct rawsock_ctx {
     int           fd;
@@ -58,6 +82,7 @@ typedef struct rawsock_ctx {
     int           proto;
     rawsock_err_t last_err;
     int           last_errno;
+    rawsock_stats_t stats;     /* per-handle I/O counters */
 } rawsock_t;
 
 /* ───────────────  Configuration  ─────────────── */
@@ -88,6 +113,18 @@ rawsock_err_t rawsock_last_err(const rawsock_t* s);
 int           rawsock_last_errno(const rawsock_t* s);
 const char*   rawsock_strerror(rawsock_err_t e);
 bool          rawsock_has_caps(void);
+
+/* ───────────────  Version & per-handle I/O statistics  ─────────────── */
+/* Library version as "MAJOR.MINOR.PATCH" (same text as RAWSOCK_VERSION_STRING). */
+const char* rawsock_version(void);
+
+/* Copy the handle counters into *out. Returns 0, or -1 when s or out is NULL.
+ * Pure query: never touches the handle nor the global error state. */
+int rawsock_stats_snapshot(const rawsock_t* s, rawsock_stats_t* out);
+
+/* Zero the handle counters. Returns 0, or -1 when s is NULL (global error is
+ * set to RSE_INVAL/EINVAL). Error state of the handle is left untouched. */
+int rawsock_stats_reset(rawsock_t* s);
 
 /* rawsock_close is inline so RAII works in every TU */
 static inline void rawsock_close(rawsock_t* s)
@@ -243,6 +280,27 @@ static inline void set_err(rawsock_t* s, rawsock_err_t e, int en)
 }
 static inline void clear_err(rawsock_t* s) { set_err(s, RSE_OK, 0); }
 
+/* ─── statistics bookkeeping (never influences I/O results) ─── */
+static inline void rawsock_stats_ok(rawsock_t* s, int is_send, size_t bytes)
+{
+    if (!s) return;
+    if (is_send) {
+        s->stats.send_ok++;
+        s->stats.bytes_sent += (uint64_t)bytes;
+    } else {
+        s->stats.recv_ok++;
+        s->stats.bytes_recv += (uint64_t)bytes;
+    }
+}
+
+static inline void rawsock_stats_fail(rawsock_t* s, int is_send, int timed_out)
+{
+    if (!s) return;
+    if (is_send) s->stats.send_fail++;
+    else         s->stats.recv_fail++;
+    if (timed_out) s->stats.timeouts++;
+}
+
 static inline struct timeval tv_from_ms(int ms)
 {
     struct timeval tv; tv.tv_sec = ms / 1000; tv.tv_usec = (ms % 1000) * 1000;
@@ -320,7 +378,11 @@ fail:
 
 ssize_t rawsock_send(rawsock_t* s, const void* pkt, size_t len, const char* dst_addr)
 {
-    if (!s || !pkt || !len || !dst_addr) { set_err(s, RSE_INVAL, EINVAL); return -1; }
+    if (!s || !pkt || !len || !dst_addr) {
+        set_err(s, RSE_INVAL, EINVAL);
+        rawsock_stats_fail(s, 1, 0);
+        return -1;
+    }
 
     struct sockaddr_storage ss;
     memset(&ss, 0, sizeof(ss));
@@ -330,41 +392,56 @@ ssize_t rawsock_send(rawsock_t* s, const void* pkt, size_t len, const char* dst_
         struct sockaddr_in* sin = (struct sockaddr_in*)&ss;
         sin->sin_family = AF_INET;
         if (inet_pton(AF_INET, dst_addr, &sin->sin_addr) != 1) {
-            set_err(s, RSE_INVAL, EINVAL); return -1;
+            set_err(s, RSE_INVAL, EINVAL);
+            rawsock_stats_fail(s, 1, 0);
+            return -1;
         }
         sslen = sizeof(*sin);
     } else if (s->af == AF_INET6) {
         struct sockaddr_in6* sin6 = (struct sockaddr_in6*)&ss;
         sin6->sin6_family = AF_INET6;
         if (inet_pton(AF_INET6, dst_addr, &sin6->sin6_addr) != 1) {
-            set_err(s, RSE_INVAL, EINVAL); return -1;
+            set_err(s, RSE_INVAL, EINVAL);
+            rawsock_stats_fail(s, 1, 0);
+            return -1;
         }
         sslen = sizeof(*sin6);
     } else {
         set_err(s, RSE_INVAL, EINVAL);
+        rawsock_stats_fail(s, 1, 0);
         return -1;
     }
 
     ssize_t n = sendto(s->fd, pkt, len, 0, (struct sockaddr*)&ss, sslen);
     if (n < 0) {
         int e = errno;
-        set_err(s, (e == EAGAIN || e == EWOULDBLOCK) ? RSE_TIMEOUT : RSE_SEND, e);
+        int timed_out = (e == EAGAIN || e == EWOULDBLOCK);
+        set_err(s, timed_out ? RSE_TIMEOUT : RSE_SEND, e);
+        rawsock_stats_fail(s, 1, timed_out);
         return -1;
     }
     clear_err(s);
+    rawsock_stats_ok(s, 1, (size_t)n);
     return n;
 }
 
 ssize_t rawsock_recv(rawsock_t* s, void* buf, size_t len)
 {
-    if (!s || !buf || !len) { set_err(s, RSE_INVAL, EINVAL); return -1; }
+    if (!s || !buf || !len) {
+        set_err(s, RSE_INVAL, EINVAL);
+        rawsock_stats_fail(s, 0, 0);
+        return -1;
+    }
     ssize_t n = recvfrom(s->fd, buf, len, 0, NULL, NULL);
     if (n < 0) {
         int e = errno;
-        set_err(s, (e == EAGAIN || e == EWOULDBLOCK) ? RSE_TIMEOUT : RSE_RECV, e);
+        int timed_out = (e == EAGAIN || e == EWOULDBLOCK);
+        set_err(s, timed_out ? RSE_TIMEOUT : RSE_RECV, e);
+        rawsock_stats_fail(s, 0, timed_out);
         return -1;
     }
     clear_err(s);
+    rawsock_stats_ok(s, 0, (size_t)n);
     return n;
 }
 
@@ -402,6 +479,26 @@ bool rawsock_has_caps(void)
     int t = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
     if (t >= 0) { close(t); return true; }
     return false;
+}
+
+/* ─── Version & statistics ─── */
+const char* rawsock_version(void)
+{
+    return RAWSOCK_VERSION_STRING;
+}
+
+int rawsock_stats_snapshot(const rawsock_t* s, rawsock_stats_t* out)
+{
+    if (!s || !out) return -1;   /* pure query: no error state is touched */
+    *out = s->stats;
+    return 0;
+}
+
+int rawsock_stats_reset(rawsock_t* s)
+{
+    if (!s) { set_err(s, RSE_INVAL, EINVAL); return -1; }
+    memset(&s->stats, 0, sizeof(s->stats));
+    return 0;
 }
 
 /* ─── Layer-1 ─── */
@@ -587,17 +684,25 @@ uint16_t rawsock_cksum_pseudo(const void* src, const void* dst,
 ssize_t rawsock_recv_auto(rawsock_t* s, void* buf, size_t len,
                                          rawsock_pkt_t* info)
 {
-    if (!s || !buf || !len) { set_err(s, RSE_INVAL, EINVAL); return -1; }
+    if (!s || !buf || !len) {
+        set_err(s, RSE_INVAL, EINVAL);
+        rawsock_stats_fail(s, 0, 0);
+        return -1;
+    }
 
     struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof ss);
     socklen_t sslen = sizeof(ss);
     ssize_t n = recvfrom(s->fd, buf, len, 0, (struct sockaddr*)&ss, &sslen);
     if (n < 0) {
         int e = errno;
-        set_err(s, (e == EAGAIN || e == EWOULDBLOCK) ? RSE_TIMEOUT : RSE_RECV, e);
+        int timed_out = (e == EAGAIN || e == EWOULDBLOCK);
+        set_err(s, timed_out ? RSE_TIMEOUT : RSE_RECV, e);
+        rawsock_stats_fail(s, 0, timed_out);
         return -1;
     }
     clear_err(s);
+    rawsock_stats_ok(s, 0, (size_t)n);
 
     if (info) {
         memset(info, 0, sizeof(*info));

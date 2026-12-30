@@ -11,6 +11,9 @@ int main() {
     static_assert(!std::is_copy_constructible<rawsock::socket>::value, "unique owner");
     static_assert(std::is_nothrow_move_constructible<rawsock::socket>::value, "movable");
     rawsock::socket empty;
+    assert(std::string(rawsock::version()) == RAWSOCK_VERSION_STRING);
+    empty.reset_stats();
+    assert(empty.stats().recv_ok == 0 && empty.stats().send_ok == 0);
     rawsock::socket moved(std::move(empty));
     assert(!empty && !moved);
     moved.close();
