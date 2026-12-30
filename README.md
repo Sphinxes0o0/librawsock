@@ -1,5 +1,7 @@
 # RawSock — Lightweight Single-Header Raw Socket Library
 
+[English](README_EN.md) · [更新与迁移说明](CHANGELOG.md)
+
 一个简洁、高效、单头文件的 C 语言原始套接字库。
 
 ## 特性
@@ -36,6 +38,35 @@
 gcc -o myprogram myprogram.c
 sudo ./myprogram    # raw socket 需要 root/CAP_NET_RAW
 ```
+
+### CMake 集成
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+(cd build && ctest --output-on-failure)
+cmake --install build --prefix "$PWD/install"
+```
+
+在使用方项目配置时传入 `-DCMAKE_PREFIX_PATH=/绝对路径/install`：
+
+```cmake
+find_package(rawsock 0.3 CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE rawsock::rawsock)
+```
+
+通过 `add_subdirectory` 或 `FetchContent` 引入源码时可直接使用同名目标。它负责提供头文件路径，应用中仍需在一个源文件中定义 `RAWSOCK_IMPLEMENTATION`。
+
+## 版本、统计与可选模块
+
+`rawsock_version()` 返回版本字符串，编译期可使用 `RAWSOCK_VERSION_STRING`。本次新增计数器改变了 `rawsock_t` 的大小，升级后请重新编译所有引用它的代码。
+
+- `rawsock_stats_snapshot(sock, &stats)` 读取 `rawsock_stats_t`，`rawsock_stats_reset(sock)` 清零。`send_ok`、`recv_ok` 统计成功调用，`bytes_sent`、`bytes_recv` 统计字节数。`timeouts` 是 `send_fail`、`recv_fail` 中超时的次数。多线程共用句柄需自行同步。
+- C++ 使用 `rawsock::version()`、`sock.stats()` 和 `sock.reset_stats()`。
+- `rawsock_if.h`：`rawsock_if_query("lo", &info)` 查询本机指定接口，macOS 回环接口用 `lo0`。`rawsock_if_info_t` 包含 `index`、`mtu`、`up`、`running`，失败返回 `-1` 并设置 `errno`。接口状态不能证明外网可达。
+- `rawsock_pcap.h`：以 `rb` 打开经典 PCAP 文件，依次调用 `rawsock_pcap_open(&reader, fp)` 和 `rawsock_pcap_next(&reader, buf, sizeof buf, &rec)`。返回 `RAWSOCK_PCAP_OK` 时，`rec.data` 指向调用方缓冲区；`RAWSOCK_PCAP_EOF` 表示正常结束。其他错误用 `rawsock_pcap_strerror()` 查询。`rawsock_pcap_close()` 不关闭 `fp`，调用方负责 `fclose()`。支持两种字节序和微秒、纳秒时间戳，不支持 PCAPNG。
+
+两个可选头文件可独立使用，无须定义实现宏，也不依赖 libpcap。
 
 ## API 分层设计
 
