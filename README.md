@@ -156,6 +156,8 @@ Linux 下默认 IPv4 配置（`hdr_incl = true`、`protocol = 0`）会选择 `IP
 
 `rawsock_set_timeout()` 的接收和发送参数分别生效，单位为毫秒。正值设置超时，`0` 取消超时，负值保留原设置。**从旧版本升级时**，如果原来传 `0` 是为了跳过某一项，请改传 `-1`。
 
+函数先设置接收超时，再设置发送超时。若后者失败，已生效的接收设置会保留。
+
 ### 配置
 ```c
 typedef struct {
@@ -202,8 +204,10 @@ int main() {
         rawsock::socket sock = rawsock::socket::open_ip4(IPPROTO_ICMP);
         uint8_t buf[1024];
         ssize_t n = sock.recv(buf, sizeof(buf));
+        std::cout << "收到 " << n << " 字节\n";
     } catch (const rawsock::error& e) {
         std::cerr << "Error: " << e.what() << std::endl;
+        return 1;
     }
 }
 ```

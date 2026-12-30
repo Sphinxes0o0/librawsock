@@ -25,6 +25,9 @@ static int timeout_enabled(int fd, int option) {
 }
 
 static void test_timeout_updates(void) {
+    assert(rawsock_set_timeout(NULL, 0, 0) == -1);
+    assert(rawsock_last_err(NULL) == RSE_INVAL);
+    assert(rawsock_last_errno(NULL) == EINVAL);
     rawsock_t s = {0};
     s.fd = socket(AF_INET, SOCK_DGRAM, 0);
     assert(s.fd >= 0);

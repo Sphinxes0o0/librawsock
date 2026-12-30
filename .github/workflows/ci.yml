@@ -108,7 +108,7 @@ jobs:
           "$CXX" -std=c++11 -Wall -Wextra tests/offline_cpp_test.cpp -o offline_cpp_test
           ./offline_cpp_test
           awk '/^```cpp$/ {snippet=1; next} /^```$/ && snippet {exit} snippet' README.md > readme.cpp
-          "$CXX" -std=c++11 readme.cpp -o readme_example
+          "$CXX" -std=c++11 -Wall -Wextra -Werror readme.cpp -o readme_example
 
   sanitizers:
     runs-on: ubuntu-latest
@@ -179,6 +179,7 @@ jobs:
       - name: Check tests
         run: |
           test -f tests/offline_unit_test.c || (echo "❌ offline_unit_test.c not found" && exit 1)
+          test -f tests/offline_cpp_test.cpp || (echo "❌ offline_cpp_test.cpp not found" && exit 1)
           echo "✓ Test files present"
 
       - name: Verify single header
