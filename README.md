@@ -7,8 +7,8 @@
 - **单头文件** — 只需 `rawsock.h`，通过 `#define RAWSOCK_IMPLEMENTATION` 引入实现
 - **分层 API** — Core / Helpers / Protocol Parsers / High-level，按需使用
 - **统一错误处理** — `rawsock_last_err()` + `rawsock_strerror()`，清晰可控
-- **C11 RAII** — `RAWSOCK_AUTO_CLOSE` 自动释放 socket，防止泄漏
-- **自动解析** — `rawsock_recv_auto()` 一键接收并解析 IP/TCP/UDP/ICMP 各层信息
+- **自动释放** — `RAWSOCK_AUTO_CLOSE` 使用 GCC/Clang 的 `cleanup` 扩展，其他编译器需要显式调用 `rawsock_close()`
+- **自动解析** — `rawsock_recv_auto()` 尝试解析 IP 和传输层头部。请检查 `l4_parsed`，当前不遍历 IPv6 扩展头
 - **零依赖** — 仅使用标准 POSIX / Linux 系统库
 
 ## 快速开始
@@ -45,7 +45,7 @@ sudo ./myprogram    # raw socket 需要 root/CAP_NET_RAW
 | **L1 Helpers** | `rawsock_bind_iface/set_timeout/pton/ntop` | 常用辅助功能 |
 | **L2 Parsers** | `rawsock_parse_ip4/ip6/tcp/udp/icmp` | 协议头解析 |
 | **L2 Checksum** | `rawsock_cksum/cksum_pseudo` | 校验和计算 |
-| **L3 Auto** | `rawsock_recv_auto` | 一键接收并自动解析全协议栈 |
+| **L3 Auto** | `rawsock_recv_auto` | 接收并尝试解析支持的协议头 |
 
 ## 示例代码
 
@@ -96,7 +96,8 @@ int main(void) {
     if (!rawsock_has_caps()) return 1;
 
     rawsock_cfg_t cfg = RAWSOCK_CFG_DEFAULT;
-    cfg.protocol = 0;   /* 捕获所有协议 */
+    cfg.protocol = IPPROTO_UDP;
+    cfg.hdr_incl = false;
     cfg.rcv_timeout_ms = 1000;
 
     RAWSOCK_AUTO_CLOSE rawsock_t* sock = rawsock_open(&cfg);
@@ -138,7 +139,7 @@ if (rawsock_parse_ip4(buf, n, &ip, &payload, &payload_len) == 0) {
 
 ## 错误处理
 
-所有函数在失败时返回 `-1`（或 `NULL`），具体错误码通过 `rawsock_last_err()` 获取：
+`rawsock_open()` 失败时返回 `NULL`，用 `NULL` 查询打开失败的原因。已有句柄的操作失败时，传入该句柄查询。独立解析和地址转换函数应直接检查返回值。
 
 ```c
 RAWSOCK_AUTO_CLOSE rawsock_t* s = rawsock_open(&cfg);
@@ -150,6 +151,10 @@ if (!s) {
 ```
 
 ## 主要数据结构
+
+Linux 下默认 IPv4 配置（`hdr_incl = true`、`protocol = 0`）会选择 `IPPROTO_RAW`，不能用于接收所有协议。接收时请指定协议。
+
+`rawsock_set_timeout()` 的接收和发送参数分别生效，单位为毫秒。正值设置超时，`0` 取消超时，负值保留原设置。**从旧版本升级时**，如果原来传 `0` 是为了跳过某一项，请改传 `-1`。
 
 ### 配置
 ```c
@@ -188,7 +193,9 @@ typedef struct {
 提供 header-only 的 C++ 封装 `rawsock.hpp`，支持 RAII 和异常：
 
 ```cpp
+#define RAWSOCK_IMPLEMENTATION
 #include "rawsock.hpp"
+#include <iostream>
 
 int main() {
     try {
@@ -216,9 +223,9 @@ g++ -std=c++11 -o myprogram myprogram.cpp
 | `arp_scan.cpp` | ARP 扫描器 | `sudo ./arp_scan 192.168.1.0/24` |
 | `ping_sweep.cpp` | ICMP 探测 | `sudo ./ping_sweep 192.168.1.0/24` |
 | `arp_monitor.cpp` | ARP 欺骗检测 | `sudo ./arp_monitor [iface]` |
-| `packet_logger.cpp` | 数据包记录 | `sudo ./packet_logger output.log [tcp\|udp\|icmp\|all]` |
+| `packet_logger.cpp` | 旧版记录示例，依赖默认协议，Linux 下无法接收所有协议 | 仅供阅读 |
 
-> **Loopback 注意**：捕获 127.0.0.1 的包需要绑定到 loopback 接口：
+> **Linux 限制**：`capture` 和 `simple_capture` 中的 `all` 选项不能实现全协议接收。以下是指定协议和回环接口的示例：
 > ```bash
 > sudo ./simple_capture udp lo   # Linux
 > sudo ./simple_capture udp lo0  # macOS
@@ -237,9 +244,11 @@ g++ -std=c++11 -o examples/simple_send   examples/simple_send.cpp
 ## 编译测试
 
 ```bash
-# C 单元测试（离线）
-gcc -o tests/offline_unit_test tests/offline_unit_test.c
+# 离线单元测试，无需 root 或外部网络
+cc -std=c11 -Wall -Wextra -o tests/offline_unit_test tests/offline_unit_test.c
 ./tests/offline_unit_test
+c++ -std=c++11 -Wall -Wextra -o tests/offline_cpp_test tests/offline_cpp_test.cpp
+./tests/offline_cpp_test
 
 # C send/recv 测试（需要 root）
 sudo ./tests/send_recv_test
@@ -251,7 +260,7 @@ sudo ./examples/capture tcp
 ## 注意事项
 
 1. **权限**：raw socket 需要 root 或 `CAP_NET_RAW` capability
-2. **单实现规则**：`RAWSOCK_IMPLEMENTATION` 只能在一个 .c 文件中定义，否则会出现重复定义链接错误
+2. **单实现规则**：每个程序只在一个 C 或 C++ 源文件中定义 `RAWSOCK_IMPLEMENTATION`，且应在首次包含库头文件之前定义
 3. **缓冲区**：建议使用 `RAWSOCK_MAX_PACKET` (65535) 字节的缓冲区
 4. **平台**：主要支持 Linux；macOS 部分功能受限（如 `SO_BINDTODEVICE` 不可用）
 

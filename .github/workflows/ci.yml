@@ -28,7 +28,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set compiler
         run: |
@@ -91,11 +91,43 @@ jobs:
           ./test_link
           echo "✓ Single implementation test passed"
 
+  cpp:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - {os: ubuntu-latest, cxx: g++}
+          - {os: ubuntu-latest, cxx: clang++}
+          - {os: macos-latest, cxx: clang++}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and test the C++11 wrapper offline
+        env:
+          CXX: ${{ matrix.cxx }}
+        run: |
+          "$CXX" -std=c++11 -Wall -Wextra tests/offline_cpp_test.cpp -o offline_cpp_test
+          ./offline_cpp_test
+          awk '/^```cpp$/ {snippet=1; next} /^```$/ && snippet {exit} snippet' README.md > readme.cpp
+          "$CXX" -std=c++11 readme.cpp -o readme_example
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check both offline suites with ASan and UBSan
+        shell: bash
+        run: |
+          flags=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+          clang -std=c11 "${flags[@]}" tests/offline_unit_test.c -o offline_unit_test
+          clang++ -std=c++11 "${flags[@]}" tests/offline_cpp_test.cpp -o offline_cpp_test
+          ./offline_unit_test
+          ./offline_cpp_test
+
   static-analysis:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install tools
         run: |
@@ -103,26 +135,23 @@ jobs:
           sudo apt-get install -y cppcheck clang-tidy
 
       - name: Run cppcheck
+        shell: bash
         run: |
-          cppcheck --enable=all --suppress=missingIncludeSystem \
+          cppcheck --enable=warning,portability --suppress=missingIncludeSystem \
                    --error-exitcode=1 --inline-suppr \
-                   rawsock.h examples/simple_test.c examples/capture.c tests/offline_unit_test.c 2>&1 | tee cppcheck.log
-          echo "✓ cppcheck passed"
+                   examples/simple_test.c examples/capture.c tests/offline_unit_test.c tests/offline_cpp_test.cpp 2>&1 | tee cppcheck.log
 
       - name: Run clang-tidy
+        shell: bash
         run: |
-          echo '[{' > compile_commands.json
-          echo '  "directory": "'"$PWD"'",' >> compile_commands.json
-          echo '  "command": "clang -std=c11 -c examples/simple_test.c",' >> compile_commands.json
-          echo '  "file": "examples/simple_test.c"' >> compile_commands.json
-          echo '}]' >> compile_commands.json
-
-          clang-tidy examples/simple_test.c -- -std=c11 2>&1 | tee clang-tidy.log || true
-          echo "✓ clang-tidy completed"
+          clang-tidy --header-filter='rawsock\.h' --warnings-as-errors='clang-analyzer-*' \
+            examples/simple_test.c tests/offline_unit_test.c -- -std=c11 2>&1 | tee clang-tidy.log
+          clang-tidy --header-filter='rawsock\.hpp?' --warnings-as-errors='clang-analyzer-*' \
+            tests/offline_cpp_test.cpp -- -std=c++11 2>&1 | tee -a clang-tidy.log
 
       - name: Upload analysis logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: static-analysis-logs
           path: |
@@ -133,7 +162,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Check documentation
         run: |

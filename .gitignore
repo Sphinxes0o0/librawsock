@@ -29,6 +29,7 @@ examples/ping_sweep
 examples/arp_monitor
 examples/packet_logger
 tests/offline_unit_test
+tests/offline_cpp_test
 tests/send_recv_test
 
 # IDE files

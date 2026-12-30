@@ -17,10 +17,7 @@ Packet capture tool demonstrating both manual parsing and `rawsock_recv_auto()`.
 # Compile
 gcc -o capture capture.c
 
-# Capture all protocols
-sudo ./capture
-
-# Capture specific protocol
+# Select a specific protocol. On Linux, protocol 0 is not a receive-all mode.
 sudo ./capture tcp
 sudo ./capture udp
 sudo ./capture icmp
@@ -36,4 +33,4 @@ sudo ./capture icmp
 ## Notes
 
 - All examples require root privileges or `CAP_NET_RAW`
-- Only one source file should `#define RAWSOCK_IMPLEMENTATION` when including `rawsock.h`
+- Define `RAWSOCK_IMPLEMENTATION` in exactly one C or C++ source file per executable.

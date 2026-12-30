@@ -23,6 +23,7 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -62,17 +63,21 @@ typedef struct rawsock_ctx {
 /* ───────────────  Configuration  ─────────────── */
 typedef struct {
     int af;            /* AF_INET or AF_INET6 */
-    int protocol;      /* IPPROTO_TCP, IPPROTO_UDP, IPPROTO_ICMP, 0=all */
+    int protocol;      /* IPv4 + hdr_incl maps 0 to IPPROTO_RAW, not receive-all */
     int rcv_timeout_ms;
     int snd_timeout_ms;
     bool hdr_incl;     /* build IP header in userland (IPv4) */
     bool broadcast;
 } rawsock_cfg_t;
 
+#ifdef __cplusplus
+#define RAWSOCK_CFG_DEFAULT rawsock_cfg_t{AF_INET, 0, 5000, 5000, true, false}
+#else
 #define RAWSOCK_CFG_DEFAULT  \
     ((rawsock_cfg_t){ .af = AF_INET, .protocol = 0, \
        .rcv_timeout_ms = 5000, .snd_timeout_ms = 5000, \
        .hdr_incl = true, .broadcast = false })
+#endif
 
 /* ───────────────  Layer-0: Core API  ─────────────── */
 rawsock_t* rawsock_open(const rawsock_cfg_t* cfg);
@@ -107,6 +112,7 @@ static inline void rawsock_auto_cleanup(rawsock_t** p)
 
 /* ───────────────  Layer-1: Helpers  ─────────────── */
 int rawsock_bind_iface(rawsock_t* s, const char* ifname);
+/* Per direction: positive = milliseconds, zero = disable, negative = unchanged. */
 int rawsock_set_timeout(rawsock_t* s, int rcv_ms, int snd_ms);
 int rawsock_pton(const char* str, int af, void* bin, size_t bin_len);
 int rawsock_ntop(const void* bin, int af, char* str, size_t str_len);
@@ -205,11 +211,8 @@ ssize_t rawsock_recv_auto(rawsock_t* s, void* buf, size_t len, rawsock_pkt_t* in
  *                        IMPLEMENTATION
  * ═══════════════════════════════════════════════════════════════════════ */
 
-#ifdef RAWSOCK_IMPLEMENTATION
-
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
+#if defined(RAWSOCK_IMPLEMENTATION) && !defined(RAWSOCK_IMPLEMENTATION_INCLUDED)
+#define RAWSOCK_IMPLEMENTATION_INCLUDED
 
 #include <stdio.h>
 #include <string.h>
@@ -217,7 +220,6 @@ ssize_t rawsock_recv_auto(rawsock_t* s, void* buf, size_t len, rawsock_pkt_t* in
 #include <time.h>
 #include <sys/socket.h>
 #include <sys/time.h>
-#include <netinet/in.h>
 #include <arpa/inet.h>
 #include <net/if.h>
 
@@ -249,9 +251,11 @@ static inline struct timeval tv_from_ms(int ms)
 
 static inline uint64_t now_us(void)
 {
+#ifdef CLOCK_MONOTONIC
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
         return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+#endif
     struct timeval tv;
     if (gettimeofday(&tv, NULL) == 0)
         return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
@@ -308,7 +312,8 @@ rawsock_t* rawsock_open(const rawsock_cfg_t* cfg)
     return s;
 
 fail:
-    set_err(s, RSE_BIND, errno);
+    /* No handle escapes a failed open. Preserve errno before cleanup. */
+    set_err(NULL, RSE_SYS, errno);
     rawsock_close(s);
     return NULL;
 }
@@ -420,17 +425,17 @@ int rawsock_bind_iface(rawsock_t* s, const char* ifname)
 int rawsock_set_timeout(rawsock_t* s, int rcv_ms, int snd_ms)
 {
     if (!s) { set_err(s, RSE_INVAL, EINVAL); return -1; }
-    if (rcv_ms > 0) {
+    if (rcv_ms >= 0) {
         struct timeval tv = tv_from_ms(rcv_ms);
         if (setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) goto fail;
     }
-    if (snd_ms > 0) {
+    if (snd_ms >= 0) {
         struct timeval tv = tv_from_ms(snd_ms);
         if (setsockopt(s->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) goto fail;
     }
     clear_err(s); return 0;
 fail:
-    set_err(s, RSE_BIND, errno); return -1;
+    set_err(s, RSE_SYS, errno); return -1;
 }
 
 int rawsock_pton(const char* str, int af, void* bin, size_t bin_len)
@@ -474,10 +479,8 @@ int rawsock_parse_ip4(const void* data, size_t len, rawsock_ip4_t* out,
     out->check    = (p[10] << 8) | p[11];
     memcpy(&out->src, p + 12, 4);
     memcpy(&out->dst, p + 16, 4);
-    if (payload) {
-        *payload = p + out->ihl;
-        *payload_len = (len > out->ihl) ? (len - out->ihl) : 0;
-    }
+    if (payload) *payload = p + out->ihl;
+    if (payload_len) *payload_len = len - out->ihl;
     return 0;
 }
 
@@ -493,10 +496,8 @@ int rawsock_parse_ip6(const void* data, size_t len, rawsock_ip6_t* out,
     out->hop_limit   = p[7];
     memcpy(out->src, p + 8,  16);
     memcpy(out->dst, p + 24, 16);
-    if (payload) {
-        *payload = p + RAWSOCK_IP6_HLEN;
-        *payload_len = (len > RAWSOCK_IP6_HLEN) ? (len - RAWSOCK_IP6_HLEN) : 0;
-    }
+    if (payload) *payload = p + RAWSOCK_IP6_HLEN;
+    if (payload_len) *payload_len = len - RAWSOCK_IP6_HLEN;
     return 0;
 }
 
@@ -558,7 +559,7 @@ uint16_t rawsock_cksum_pseudo(const void* src, const void* dst,
                                              size_t addr_len, uint8_t proto,
                                              const void* data, size_t len)
 {
-    if (!src || !dst || !data || addr_len == 0) return 0;
+    if (!src || !dst || !data || (addr_len != 4 && addr_len != 16)) return 0;
     uint8_t ph[40]; size_t ph_len = 0;
     memcpy(ph + ph_len, src, addr_len); ph_len += addr_len;
     memcpy(ph + ph_len, dst, addr_len); ph_len += addr_len;

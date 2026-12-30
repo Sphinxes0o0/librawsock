@@ -3,8 +3,8 @@
  * @brief C++ Header-Only Wrapper for RawSock
  *
  * Usage:
+ *   #define RAWSOCK_IMPLEMENTATION  // in exactly one C or C++ source file
  *   #include "rawsock.hpp"
- *   // No need to define RAWSOCK_IMPLEMENTATION — the .c file that has it
  *
  * Compile:
  *   g++ -std=c++11 -o myprogram myprogram.cpp
@@ -65,7 +65,7 @@ public:
         if (!s_) throw error(last_err(), last_errno());
     }
 
-    /// Open with default config (IPv4, all protocols)
+    /// Open with default config (IPv4, IPPROTO_RAW)
     static socket open() { return socket(RAWSOCK_CFG_DEFAULT); }
 
     /// Open IPv4 socket for specific protocol
