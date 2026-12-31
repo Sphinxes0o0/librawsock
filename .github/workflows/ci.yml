@@ -108,7 +108,7 @@ jobs:
           ./offline_cpp_test
           awk '/^```cpp$/ {snippet=1; next} /^```$/ && snippet {exit} snippet' README.md > readme.cpp
           "$CXX" -std=c++11 -Wall -Wextra -Werror readme.cpp -o readme_example
-          printf '%s\n' '#include "rawsock_if.h"' '#include "rawsock_pcap.h"' > extensions.cpp
+          printf '%s\n' '#include "rawsock_if.h"' '#include "rawsock_pcap.h"' '#include "rawsock_proto.h"' > extensions.cpp
           "$CXX" -std=c++11 -Wall -Wextra -Werror -fsyntax-only extensions.cpp
 
   cmake:
@@ -162,6 +162,24 @@ jobs:
           clang++ -std=c++11 "${flags[@]}" tests/offline_cpp_test.cpp -o offline_cpp_test
           ./offline_cpp_test
 
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Deterministic fuzz run
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror -g -O1 \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            tests/fuzz_parse.c -o fuzz_deterministic
+          ./fuzz_deterministic
+      - name: Coverage-guided fuzz run
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror -g -O1 -DRAWSOCK_LIBFUZZER \
+            -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+            tests/fuzz_parse.c -o fuzz_parse
+          ./fuzz_parse -max_total_time=60 -print_final_stats=1
+
   static-analysis:
     runs-on: ubuntu-latest
     steps:
@@ -179,7 +197,7 @@ jobs:
           # Warnings are reported for review but only errors fail the job.
           cppcheck --enable=warning,portability --suppress=missingIncludeSystem --inline-suppr \
                    --xml --xml-version=2 \
-                   examples/simple_test.c examples/capture.c tests/offline_*.c tests/offline_cpp_test.cpp \
+                   examples/simple_test.c examples/capture.c tests/offline_*.c tests/offline_cpp_test.cpp tests/fuzz_parse.c \
                    2> cppcheck.xml | tee cppcheck.log || true
           python3 - <<'PY'
           import sys
@@ -217,7 +235,7 @@ jobs:
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build-and-test, cpp, cmake, sanitizers, static-analysis, documentation]
+    needs: [build-and-test, cpp, cmake, sanitizers, fuzz, static-analysis, documentation]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -234,7 +252,8 @@ jobs:
           test "$GITHUB_REF_NAME" = "v$(./version)"
           git archive --format=tar.gz --prefix="rawsock-$GITHUB_REF_NAME/" \
             -o "rawsock-$GITHUB_REF_NAME.tar.gz" HEAD -- \
-            rawsock.h rawsock.hpp rawsock_if.h rawsock_pcap.h CMakeLists.txt cmake tests README.md README_EN.md CHANGELOG.md
+            rawsock.h rawsock.hpp rawsock_if.h rawsock_pcap.h rawsock_proto.h \
+            CMakeLists.txt cmake tests README.md README_EN.md CHANGELOG.md LICENSE
           sha256sum rawsock-*.tar.gz > SHA256SUMS
       - name: Create release for a maintainer-pushed tag
         env:

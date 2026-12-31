@@ -229,6 +229,419 @@ static void test_pton_invalid(void) {
     assert(rawsock_pton("127.0.0.1", AF_UNSPEC, v4, sizeof(v4)) < 0);
 }
 
+/* ─── IPv6 extension-header chain ─────────────────────────────────────────── */
+
+#define TEST_PKT_CAP 512
+
+/* 2001:db8::1 -> 2001:db8::2, hop limit 64. Payload length is patched later. */
+static void ip6_base_header(uint8_t* p, uint8_t next_header) {
+    memset(p, 0, RAWSOCK_IP6_HLEN);
+    p[0] = 0x60;  // version 6, no traffic class / flow label
+    p[6] = next_header;
+    p[7] = 64;
+    p[8] = 0x20; p[9] = 0x01; p[10] = 0x0d; p[11] = 0xb8; p[23] = 0x01;
+    p[24] = 0x20; p[25] = 0x01; p[26] = 0x0d; p[27] = 0xb8; p[39] = 0x02;
+}
+
+static void ip6_set_payload_len(uint8_t* p, size_t total) {
+    size_t payload_len = total - RAWSOCK_IP6_HLEN;
+    p[4] = (uint8_t)(payload_len >> 8);
+    p[5] = (uint8_t)(payload_len & 0xff);
+}
+
+/* Options-style extension header (Hop-by-Hop / Routing / Destination Options):
+ * size is (hdr_ext_len + 1) * 8 bytes. */
+static size_t ext_opts(uint8_t* p, uint8_t next_header, uint8_t hdr_ext_len) {
+    size_t size = ((size_t)hdr_ext_len + 1u) * 8u;
+    memset(p, 0, size);
+    p[0] = next_header;
+    p[1] = hdr_ext_len;
+    return size;
+}
+
+/* Authentication Header: size is (len_field + 2) * 4 bytes. */
+static size_t ext_ah(uint8_t* p, uint8_t next_header, uint8_t len_field) {
+    size_t size = ((size_t)len_field + 2u) * 4u;
+    memset(p, 0, size);
+    p[0] = next_header;
+    p[1] = len_field;
+    return size;
+}
+
+/* Fixed 8-byte Fragment header; frag_field is bytes 2..3 verbatim
+ * (fragment offset in the top 13 bits, then reserved + more-fragments). */
+static size_t ext_fragment(uint8_t* p, uint8_t next_header, uint16_t frag_field) {
+    memset(p, 0, 8);
+    p[0] = next_header;
+    p[2] = (uint8_t)(frag_field >> 8);
+    p[3] = (uint8_t)(frag_field & 0xff);
+    return 8;
+}
+
+static size_t l4_tcp(uint8_t* p, uint16_t src_port, uint16_t dst_port) {
+    memset(p, 0, RAWSOCK_TCP_HLEN);
+    p[0] = (uint8_t)(src_port >> 8); p[1] = (uint8_t)(src_port & 0xff);
+    p[2] = (uint8_t)(dst_port >> 8); p[3] = (uint8_t)(dst_port & 0xff);
+    p[4] = 0x00; p[5] = 0x00; p[6] = 0x00; p[7] = 0x01;  // seq = 1
+    p[12] = 0x50;  // data offset = 20 bytes
+    p[13] = 0x02;  // SYN
+    return RAWSOCK_TCP_HLEN;
+}
+
+static size_t l4_udp(uint8_t* p, uint16_t src_port, uint16_t dst_port) {
+    memset(p, 0, RAWSOCK_UDP_HLEN);
+    p[0] = (uint8_t)(src_port >> 8); p[1] = (uint8_t)(src_port & 0xff);
+    p[2] = (uint8_t)(dst_port >> 8); p[3] = (uint8_t)(dst_port & 0xff);
+    p[4] = 0x00; p[5] = 0x08;  // length = 8
+    return RAWSOCK_UDP_HLEN;
+}
+
+/* `count` Destination Options headers chained in front of a TCP header. */
+static size_t ip6_ext_chain(uint8_t* pkt, unsigned count, uint8_t upper) {
+    size_t off = RAWSOCK_IP6_HLEN;
+    unsigned i;
+    ip6_base_header(pkt, count ? RAWSOCK_IP6_EXT_DSTOPTS : upper);
+    for (i = 0; i < count; ++i) {
+        uint8_t next = (i + 1 == count) ? upper : RAWSOCK_IP6_EXT_DSTOPTS;
+        off += ext_opts(pkt + off, next, 1);  // 16 bytes each
+    }
+    off += l4_tcp(pkt + off, 1234, 5678);
+    ip6_set_payload_len(pkt, off);
+    return off;
+}
+
+/* Valid packet carrying Hop-by-Hop -> Routing -> Destination Options -> TCP. */
+static void test_ip6_ext_valid_chain(void) {
+    uint8_t pkt[TEST_PKT_CAP];
+    size_t off = RAWSOCK_IP6_HLEN;
+    size_t total;
+    rawsock_ip6_t ip6, ip6_ref;
+    rawsock_tcp_t tcp;
+    uint8_t proto = 0;
+    const void* payload = NULL;
+    size_t payload_len = 0;
+
+    ip6_base_header(pkt, RAWSOCK_IP6_EXT_HOPBYHOP);
+    off += ext_opts(pkt + off, RAWSOCK_IP6_EXT_ROUTING, 1);   // Hop-by-Hop, 16 bytes
+    off += ext_opts(pkt + off, RAWSOCK_IP6_EXT_DSTOPTS, 1);   // Routing, 16 bytes
+    off += ext_opts(pkt + off, IPPROTO_TCP, 1);               // Destination Options
+    off += l4_tcp(pkt + off, 12345, 443);
+    total = off;
+    ip6_set_payload_len(pkt, total);
+
+    assert(rawsock_parse_ip6_ext(pkt, total, &ip6, &proto, &payload, &payload_len) == 0);
+    assert(proto == IPPROTO_TCP);
+    assert(payload == pkt + RAWSOCK_IP6_HLEN + 48);
+    assert(payload_len == RAWSOCK_TCP_HLEN);
+    assert(ip6.next_header == RAWSOCK_IP6_EXT_HOPBYHOP);
+    assert(ip6.hop_limit == 64);
+    assert(ip6.payload_len == total - RAWSOCK_IP6_HLEN);
+
+    assert(rawsock_parse_tcp(payload, payload_len, &tcp) == 0);
+    assert(tcp.src_port == 12345);
+    assert(tcp.dst_port == 443);
+    assert(tcp.doff == 20);
+
+    /* The base header matches what rawsock_parse_ip6() reports. */
+    assert(rawsock_parse_ip6(pkt, total, &ip6_ref, NULL, NULL) == 0);
+    assert(ip6_ref.next_header == ip6.next_header);
+    assert(ip6_ref.payload_len == ip6.payload_len);
+    assert(memcmp(ip6_ref.src, ip6.src, sizeof(ip6.src)) == 0);
+    assert(memcmp(ip6_ref.dst, ip6.dst, sizeof(ip6.dst)) == 0);
+
+    /* Every output is optional. */
+    assert(rawsock_parse_ip6_ext(pkt, total, NULL, NULL, NULL, NULL) == 0);
+}
+
+/* Authentication and Fragment headers are skipped too; only a first fragment
+ * carries an upper-layer header, so that is the only one accepted. */
+static void test_ip6_ext_ah_and_fragment(void) {
+    uint8_t pkt[TEST_PKT_CAP];
+    size_t off = RAWSOCK_IP6_HLEN;
+    size_t total;
+    rawsock_udp_t udp;
+    uint8_t proto = 0;
+    const void* payload = NULL;
+    size_t payload_len = 0;
+
+    ip6_base_header(pkt, RAWSOCK_IP6_EXT_HOPBYHOP);
+    off += ext_opts(pkt + off, RAWSOCK_IP6_EXT_AH, 1);        // 16 bytes
+    off += ext_ah(pkt + off, RAWSOCK_IP6_EXT_FRAGMENT, 1);    // (1 + 2) * 4 = 12
+    off += ext_fragment(pkt + off, IPPROTO_UDP, 0x0001);      // first fragment, M set
+    off += l4_udp(pkt + off, 8080, 53);
+    total = off;
+    ip6_set_payload_len(pkt, total);
+
+    assert(rawsock_parse_ip6_ext(pkt, total, NULL, &proto, &payload, &payload_len) == 0);
+    assert(proto == IPPROTO_UDP);
+    assert(payload == pkt + RAWSOCK_IP6_HLEN + 16 + 12 + 8);
+    assert(payload_len == RAWSOCK_UDP_HLEN);
+    assert(rawsock_parse_udp(payload, payload_len, &udp) == 0);
+    assert(udp.src_port == 8080);
+    assert(udp.dst_port == 53);
+
+    /* A later fragment holds no upper-layer header: refused, not mis-parsed. */
+    off = RAWSOCK_IP6_HLEN;
+    ip6_base_header(pkt, RAWSOCK_IP6_EXT_FRAGMENT);
+    off += ext_fragment(pkt + off, IPPROTO_UDP, 0x0008);      // offset = 1
+    off += l4_udp(pkt + off, 8080, 53);
+    ip6_set_payload_len(pkt, off);
+    assert(rawsock_parse_ip6_ext(pkt, off, NULL, &proto, &payload, &payload_len) == -1);
+}
+
+/* No extension headers: the walker agrees with rawsock_parse_ip6(). */
+static void test_ip6_ext_no_ext_headers(void) {
+    static const uint8_t protos[] = {IPPROTO_TCP, IPPROTO_UDP, IPPROTO_ICMPV6, 59};
+    size_t i;
+
+    for (i = 0; i < sizeof(protos); ++i) {
+        uint8_t pkt[TEST_PKT_CAP];
+        size_t total;
+        rawsock_ip6_t ip6, ip6_ref;
+        const void* ref = NULL;
+        size_t ref_len = 0;
+        uint8_t proto = 0;
+        const void* payload = NULL;
+        size_t payload_len = 0;
+
+        ip6_base_header(pkt, protos[i]);
+        total = RAWSOCK_IP6_HLEN + l4_tcp(pkt + RAWSOCK_IP6_HLEN, 1000, 2000);
+        ip6_set_payload_len(pkt, total);
+
+        assert(rawsock_parse_ip6(pkt, total, &ip6_ref, &ref, &ref_len) == 0);
+        assert(rawsock_parse_ip6_ext(pkt, total, &ip6, &proto, &payload, &payload_len) == 0);
+        assert(proto == ip6_ref.next_header);
+        assert(payload == ref);
+        assert(payload_len == ref_len);
+        assert(ip6.next_header == ip6_ref.next_header);
+        assert(ip6.payload_len == ip6_ref.payload_len);
+    }
+}
+
+/* A chain longer than RAWSOCK_IP6_EXT_MAX is refused; the boundary itself is
+ * still walked. */
+static void test_ip6_ext_chain_too_long(void) {
+    uint8_t pkt[TEST_PKT_CAP];
+    uint8_t proto = 0;
+    const void* payload = NULL;
+    size_t payload_len = 0;
+    size_t total;
+
+    total = ip6_ext_chain(pkt, RAWSOCK_IP6_EXT_MAX, IPPROTO_TCP);
+    assert(rawsock_parse_ip6_ext(pkt, total, NULL, &proto, &payload, &payload_len) == 0);
+    assert(proto == IPPROTO_TCP);
+    assert(payload == pkt + RAWSOCK_IP6_HLEN + (size_t)RAWSOCK_IP6_EXT_MAX * 16);
+    assert(payload_len == RAWSOCK_TCP_HLEN);
+
+    total = ip6_ext_chain(pkt, RAWSOCK_IP6_EXT_MAX + 1, IPPROTO_TCP);
+    assert(rawsock_parse_ip6_ext(pkt, total, NULL, &proto, &payload, &payload_len) == -1);
+
+    /* A self-referencing chain cannot loop forever either. */
+    total = ip6_ext_chain(pkt, 2 * RAWSOCK_IP6_EXT_MAX, IPPROTO_TCP);
+    assert(rawsock_parse_ip6_ext(pkt, total, NULL, &proto, &payload, &payload_len) == -1);
+}
+
+/* A declared length of zero is an illegal length and must fail safely. */
+static void test_ip6_ext_zero_length(void) {
+    static const uint8_t kinds[] = {
+        RAWSOCK_IP6_EXT_HOPBYHOP,
+        RAWSOCK_IP6_EXT_ROUTING,
+        RAWSOCK_IP6_EXT_DSTOPTS,
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(kinds); ++i) {
+        uint8_t pkt[TEST_PKT_CAP];
+        size_t off = RAWSOCK_IP6_HLEN;
+        uint8_t proto = 0xAB;
+        const void* payload = (const void*)pkt;
+        size_t payload_len = 0xABCD;
+
+        ip6_base_header(pkt, kinds[i]);
+        off += ext_opts(pkt + off, IPPROTO_TCP, 0);  // declares (0 + 1) * 8
+        off += l4_tcp(pkt + off, 12345, 443);
+        ip6_set_payload_len(pkt, off);
+
+        assert(rawsock_parse_ip6_ext(pkt, off, NULL, &proto, &payload, &payload_len) == -1);
+        /* Failure leaves every output untouched. */
+        assert(proto == 0xAB);
+        assert(payload == (const void*)pkt);
+        assert(payload_len == 0xABCD);
+    }
+
+    {
+        uint8_t pkt[TEST_PKT_CAP];
+        size_t off = RAWSOCK_IP6_HLEN;
+        ip6_base_header(pkt, RAWSOCK_IP6_EXT_AH);
+        off += ext_ah(pkt + off, IPPROTO_TCP, 0);    // declares (0 + 2) * 4
+        off += l4_tcp(pkt + off, 12345, 443);
+        ip6_set_payload_len(pkt, off);
+        assert(rawsock_parse_ip6_ext(pkt, off, NULL, NULL, NULL, NULL) == -1);
+    }
+
+    /* Zero length inside a chain is refused as well. */
+    {
+        uint8_t pkt[TEST_PKT_CAP];
+        size_t off = RAWSOCK_IP6_HLEN;
+        ip6_base_header(pkt, RAWSOCK_IP6_EXT_HOPBYHOP);
+        off += ext_opts(pkt + off, RAWSOCK_IP6_EXT_DSTOPTS, 1);
+        off += ext_opts(pkt + off, IPPROTO_TCP, 0);
+        off += l4_tcp(pkt + off, 12345, 443);
+        ip6_set_payload_len(pkt, off);
+        assert(rawsock_parse_ip6_ext(pkt, off, NULL, NULL, NULL, NULL) == -1);
+    }
+}
+
+/* Truncated packets and lengths that run past the buffer fail safely. */
+static void test_ip6_ext_truncated(void) {
+    uint8_t pkt[TEST_PKT_CAP];
+    size_t off;
+
+    /* Header declares 40 bytes, only 16 of them are present. */
+    ip6_base_header(pkt, RAWSOCK_IP6_EXT_HOPBYHOP);
+    ext_opts(pkt + RAWSOCK_IP6_HLEN, IPPROTO_TCP, 4);  // declares 40 bytes
+    off = RAWSOCK_IP6_HLEN + 16;                       // but only 16 arrived
+    ip6_set_payload_len(pkt, off);
+    assert(rawsock_parse_ip6_ext(pkt, off, NULL, NULL, NULL, NULL) == -1);
+
+    /* Nothing follows the base header. */
+    ip6_base_header(pkt, RAWSOCK_IP6_EXT_DSTOPTS);
+    assert(rawsock_parse_ip6_ext(pkt, RAWSOCK_IP6_HLEN, NULL, NULL, NULL, NULL) == -1);
+
+    /* A single byte: the length field itself is missing. */
+    ip6_base_header(pkt, RAWSOCK_IP6_EXT_ROUTING);
+    pkt[RAWSOCK_IP6_HLEN] = IPPROTO_TCP;
+    assert(rawsock_parse_ip6_ext(pkt, RAWSOCK_IP6_HLEN + 1, NULL, NULL, NULL, NULL) == -1);
+
+    /* Fragment header cut short. */
+    ip6_base_header(pkt, RAWSOCK_IP6_EXT_FRAGMENT);
+    memset(pkt + RAWSOCK_IP6_HLEN, 0, 4);
+    pkt[RAWSOCK_IP6_HLEN] = IPPROTO_TCP;
+    assert(rawsock_parse_ip6_ext(pkt, RAWSOCK_IP6_HLEN + 4, NULL, NULL, NULL, NULL) == -1);
+
+    /* Chain cut in the middle: the second header never arrives. */
+    ip6_base_header(pkt, RAWSOCK_IP6_EXT_HOPBYHOP);
+    off = RAWSOCK_IP6_HLEN + ext_opts(pkt + RAWSOCK_IP6_HLEN, RAWSOCK_IP6_EXT_DSTOPTS, 1);
+    assert(rawsock_parse_ip6_ext(pkt, off, NULL, NULL, NULL, NULL) == -1);
+
+    /* Not enough for a base header, and not IPv6 at all. */
+    ip6_base_header(pkt, IPPROTO_TCP);
+    assert(rawsock_parse_ip6_ext(pkt, RAWSOCK_IP6_HLEN - 1, NULL, NULL, NULL, NULL) == -1);
+    assert(rawsock_parse_ip6_ext(pkt, 0, NULL, NULL, NULL, NULL) == -1);
+    assert(rawsock_parse_ip6_ext(NULL, 64, NULL, NULL, NULL, NULL) == -1);
+    pkt[0] = 0x45;
+    assert(rawsock_parse_ip6_ext(pkt, 64, NULL, NULL, NULL, NULL) == -1);
+}
+
+/* Extension headers that cannot be walked safely are refused, not guessed. */
+static void test_ip6_ext_unsupported(void) {
+    static const uint8_t kinds[] = {
+        RAWSOCK_IP6_EXT_ESP,
+        RAWSOCK_IP6_EXT_MOBILITY,
+        RAWSOCK_IP6_EXT_HIP,
+        RAWSOCK_IP6_EXT_SHIM6,
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(kinds); ++i) {
+        uint8_t pkt[TEST_PKT_CAP];
+        size_t off = RAWSOCK_IP6_HLEN;
+
+        /* Directly after the base header. */
+        ip6_base_header(pkt, kinds[i]);
+        off += ext_opts(pkt + off, IPPROTO_TCP, 1);
+        off += l4_tcp(pkt + off, 12345, 443);
+        ip6_set_payload_len(pkt, off);
+        assert(rawsock_parse_ip6_ext(pkt, off, NULL, NULL, NULL, NULL) == -1);
+
+        /* And in the middle of an otherwise walkable chain. */
+        off = RAWSOCK_IP6_HLEN;
+        ip6_base_header(pkt, RAWSOCK_IP6_EXT_HOPBYHOP);
+        off += ext_opts(pkt + off, kinds[i], 1);
+        off += ext_opts(pkt + off, IPPROTO_TCP, 1);
+        off += l4_tcp(pkt + off, 12345, 443);
+        ip6_set_payload_len(pkt, off);
+        assert(rawsock_parse_ip6_ext(pkt, off, NULL, NULL, NULL, NULL) == -1);
+    }
+}
+
+/* rawsock_recv_auto() must resolve protocol / L4 behind extension headers and
+ * stay byte-for-byte identical for packets without them. Driven through a
+ * local socketpair so the test needs no network. */
+static void test_recv_auto_ipv6_ext(void) {
+    int sv[2];
+    uint8_t pkt[TEST_PKT_CAP];
+    uint8_t buf[TEST_PKT_CAP];
+    rawsock_pkt_t info;
+    rawsock_stats_t st;
+    rawsock_t s;
+    size_t total;
+    size_t expected_bytes = 0;
+    ssize_t n;
+
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+    memset(&s, 0, sizeof s);
+    s.fd = sv[0];
+    s.af = AF_INET6;
+    s.proto = IPPROTO_TCP;
+
+    /* 1. Hop-by-Hop -> Routing -> Destination Options -> TCP. */
+    ip6_base_header(pkt, RAWSOCK_IP6_EXT_HOPBYHOP);
+    total = RAWSOCK_IP6_HLEN;
+    total += ext_opts(pkt + total, RAWSOCK_IP6_EXT_ROUTING, 1);
+    total += ext_opts(pkt + total, RAWSOCK_IP6_EXT_DSTOPTS, 1);
+    total += ext_opts(pkt + total, IPPROTO_TCP, 1);
+    total += l4_tcp(pkt + total, 12345, 443);
+    ip6_set_payload_len(pkt, total);
+    expected_bytes += total;
+    assert(send(sv[1], pkt, total, 0) == (ssize_t)total);
+    n = rawsock_recv_auto(&s, buf, sizeof buf, &info);
+    assert(n == (ssize_t)total);
+    assert(rawsock_last_err(&s) == RSE_OK);
+    assert(info.pkt_len == total);
+    assert(info.ip_ver == 6);
+    assert(info.protocol == IPPROTO_TCP);
+    assert(info.l4_parsed == 1);
+    assert(info.src_port == 12345);
+    assert(info.dst_port == 443);
+    assert(info.l4.tcp.doff == 20);
+    assert(strcmp(info.src_ip, "2001:db8::1") == 0);
+    assert(strcmp(info.dst_ip, "2001:db8::2") == 0);
+
+    /* 2. No extension headers: unchanged behaviour. */
+    ip6_base_header(pkt, IPPROTO_TCP);
+    total = RAWSOCK_IP6_HLEN + l4_tcp(pkt + RAWSOCK_IP6_HLEN, 4321, 80);
+    ip6_set_payload_len(pkt, total);
+    expected_bytes += total;
+    assert(send(sv[1], pkt, total, 0) == (ssize_t)total);
+    n = rawsock_recv_auto(&s, buf, sizeof buf, &info);
+    assert(n == (ssize_t)total);
+    assert(info.ip_ver == 6);
+    assert(info.protocol == IPPROTO_TCP);
+    assert(info.l4_parsed == 1);
+    assert(info.src_port == 4321);
+    assert(info.dst_port == 80);
+
+    /* 3. Unwalkable chain: still returns the packet, no L4 claims. */
+    total = ip6_ext_chain(pkt, RAWSOCK_IP6_EXT_MAX + 1, IPPROTO_TCP);
+    expected_bytes += total;
+    assert(send(sv[1], pkt, total, 0) == (ssize_t)total);
+    n = rawsock_recv_auto(&s, buf, sizeof buf, &info);
+    assert(n == (ssize_t)total);
+    assert(info.ip_ver == 6);
+    assert(info.protocol == RAWSOCK_IP6_EXT_DSTOPTS);
+    assert(info.l4_parsed == 0);
+
+    /* Return convention and counters are untouched by the new walker. */
+    assert(rawsock_stats_snapshot(&s, &st) == 0);
+    assert(st.recv_ok == 3);
+    assert(st.recv_fail == 0);
+    assert(st.bytes_recv == (uint64_t)expected_bytes);
+
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(void) {
     test_invalid_open_sets_global_error();
     test_timeout_updates();
@@ -241,6 +654,14 @@ int main(void) {
     test_parse_ip6_truncated();
     test_cksum_edge_cases();
     test_pton_invalid();
+    test_ip6_ext_valid_chain();
+    test_ip6_ext_ah_and_fragment();
+    test_ip6_ext_no_ext_headers();
+    test_ip6_ext_chain_too_long();
+    test_ip6_ext_zero_length();
+    test_ip6_ext_truncated();
+    test_ip6_ext_unsupported();
+    test_recv_auto_ipv6_ext();
 
     puts("offline_unit_test: all checks passed");
     return 0;

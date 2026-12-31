@@ -62,12 +62,12 @@ static void test_version(void)
     char expected[32];
 
     assert(RAWSOCK_VERSION_MAJOR == 0);
-    assert(RAWSOCK_VERSION_MINOR == 3);
+    assert(RAWSOCK_VERSION_MINOR == 4);
     assert(RAWSOCK_VERSION_PATCH == 0);
     assert(RAWSOCK_VERSION ==
            (RAWSOCK_VERSION_MAJOR * 10000 + RAWSOCK_VERSION_MINOR * 100 + RAWSOCK_VERSION_PATCH));
-    assert(RAWSOCK_VERSION == 300);
-    assert(strcmp(RAWSOCK_VERSION_STRING, "0.3.0") == 0);
+    assert(RAWSOCK_VERSION == 400);
+    assert(strcmp(RAWSOCK_VERSION_STRING, "0.4.0") == 0);
 
     const char* v = rawsock_version();
     assert(v != NULL);
