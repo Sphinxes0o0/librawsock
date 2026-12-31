@@ -87,6 +87,8 @@ static void violation(const char* what, const uint8_t* data, size_t len)
 
 /* ───────────────  Deterministic PRNG  ─────────────── */
 
+/* Only the deterministic driver needs these; libFuzzer supplies its own input. */
+#ifndef RAWSOCK_LIBFUZZER
 typedef struct { uint64_t s; } fuzz_rng_t;
 
 static void rng_seed(fuzz_rng_t* r, uint64_t seed) { r->s = seed; }
@@ -180,6 +182,7 @@ static const seed_t k_seeds[] = {
 };
 
 #define SEED_COUNT (sizeof k_seeds / sizeof k_seeds[0])
+#endif /* !RAWSOCK_LIBFUZZER */
 
 /* ───────────────  Packet parsers  ─────────────── */
 
