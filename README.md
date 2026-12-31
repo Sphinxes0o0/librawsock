@@ -10,7 +10,7 @@
 - **分层 API** — Core / Helpers / Protocol Parsers / High-level，按需使用
 - **统一错误处理** — `rawsock_last_err()` + `rawsock_strerror()`，清晰可控
 - **自动释放** — `RAWSOCK_AUTO_CLOSE` 使用 GCC/Clang 的 `cleanup` 扩展，其他编译器需要显式调用 `rawsock_close()`
-- **自动解析** — `rawsock_recv_auto()` 尝试解析 IP 和传输层头部。请检查 `l4_parsed`，当前不遍历 IPv6 扩展头
+- **自动解析** — `rawsock_recv_auto()` 尝试解析 IP 和传输层头部，并会跳过受支持的 IPv6 扩展头。请检查 `l4_parsed`
 - **零依赖** — 仅使用标准 POSIX / Linux 系统库
 
 ## 快速开始
@@ -66,7 +66,10 @@ target_link_libraries(my_app PRIVATE rawsock::rawsock)
 - `rawsock_if.h`：`rawsock_if_query("lo", &info)` 查询本机指定接口，macOS 回环接口用 `lo0`。`rawsock_if_info_t` 包含 `index`、`mtu`、`up`、`running`，失败返回 `-1` 并设置 `errno`。接口状态不能证明外网可达。
 - `rawsock_pcap.h`：以 `rb` 打开经典 PCAP 文件，依次调用 `rawsock_pcap_open(&reader, fp)` 和 `rawsock_pcap_next(&reader, buf, sizeof buf, &rec)`。返回 `RAWSOCK_PCAP_OK` 时，`rec.data` 指向调用方缓冲区；`RAWSOCK_PCAP_EOF` 表示正常结束。其他错误用 `rawsock_pcap_strerror()` 查询。`rawsock_pcap_close()` 不关闭 `fp`，调用方负责 `fclose()`。支持两种字节序和微秒、纳秒时间戳，不支持 PCAPNG。
 
-两个可选头文件可独立使用，无须定义实现宏，也不依赖 libpcap。
+- `rawsock_proto.h`：解析 ARP（`rawsock_proto_arp_parse`）、ICMPv6（`rawsock_proto_icmp6_parse`）、IGMP（`rawsock_proto_igmp_parse`）和 DNS（`rawsock_proto_dns_parse_header`、`rawsock_proto_dns_read_name`、`rawsock_proto_dns_iter_*`）。解析成功返回 `0`，失败返回 `-1` 并通过 `rawsock_proto_err_t` 说明原因，可用 `rawsock_proto_strerror()` 查询。失败时不修改输出参数。
+- `rawsock_parse_ip6_ext()` 遍历 IPv6 扩展头链（Hop-by-Hop、Routing、Destination Options、AH、Fragment），最多跳过 `RAWSOCK_IP6_EXT_MAX` 个；遇到 ESP、Mobility、HIP、Shim6、非首片或非法长度时返回 `-1`。`rawsock_recv_auto()` 对 IPv6 报文使用它。
+
+三个可选头文件可独立使用，无须定义实现宏，也不依赖 libpcap。
 
 ## API 分层设计
 
@@ -301,4 +304,4 @@ sudo ./examples/capture tcp
 
 ## 许可证
 
-MIT License
+[MIT License](LICENSE)，全文见仓库根目录的 `LICENSE` 文件。

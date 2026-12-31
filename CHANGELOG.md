@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.3.0 — Unreleased
+## 0.4.0 — 2027-01-01
+
+- Added the MIT `LICENSE` file referenced by both READMEs.
+- Added optional protocol parsers for ARP, ICMPv6, IGMP and DNS in `rawsock_proto.h`.
+- Added IPv6 extension header traversal through `rawsock_parse_ip6_ext()`, used by `rawsock_recv_auto()`.
+- Added an offline fuzz harness (`tests/fuzz_parse.c`) that covers the core parsers, the PCAP reader and the new protocol parsers, with a deterministic mode and a libFuzzer entry point.
+- `rawsock_proto_dns_read_name()` validates the whole name before checking the caller's buffer, so a malformed message reports its own error and the output stays untouched on failure.
+
+## 0.3.0 — 2026-12-31
 
 - Added per-handle I/O counters and a runtime version query.
 - Added optional standalone headers for local interface metadata and offline classic PCAP reading.

@@ -2,10 +2,11 @@
 
 ## Protocol Parsing
 
-- [ ] ARP
-- [ ] ICMPv6
-- [ ] IGMP
-- [ ] DNS
+- [x] ARP — `rawsock_proto_arp_parse` in `rawsock_proto.h`
+- [x] ICMPv6 — `rawsock_proto_icmp6_parse` in `rawsock_proto.h`
+- [x] IGMP — `rawsock_proto_igmp_parse` in `rawsock_proto.h`
+- [x] DNS — header, name and bounded walker in `rawsock_proto.h`
+- [x] IPv6 extension header chain — `rawsock_parse_ip6_ext` in `rawsock.h`
 
 ## Examples
 

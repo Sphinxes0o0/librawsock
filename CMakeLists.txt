@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(rawsock VERSION 0.3.0 LANGUAGES NONE)
+project(rawsock VERSION 0.4.0 LANGUAGES NONE)
 
 add_library(rawsock INTERFACE)
 add_library(rawsock::rawsock ALIAS rawsock)
@@ -17,7 +17,7 @@ include(CTest)
 if(BUILD_TESTING)
   enable_language(C)
   enable_language(CXX)
-  foreach(suite IN ITEMS unit stats if pcap cpp)
+  foreach(suite IN ITEMS unit stats if pcap proto cpp)
     set(test_name offline_${suite}_test)
     if(suite STREQUAL "cpp")
       add_executable(${test_name} tests/${test_name}.cpp)
@@ -42,7 +42,8 @@ write_basic_package_version_file(
   COMPATIBILITY SameMinorVersion ARCH_INDEPENDENT)
 install(TARGETS rawsock EXPORT rawsockTargets)
 install(EXPORT rawsockTargets NAMESPACE rawsock:: DESTINATION "${config_dir}")
-install(FILES rawsock.h rawsock.hpp rawsock_if.h rawsock_pcap.h DESTINATION include)
+install(FILES rawsock.h rawsock.hpp rawsock_if.h rawsock_pcap.h rawsock_proto.h DESTINATION include)
+install(FILES LICENSE DESTINATION share/licenses/rawsock)
 install(FILES cmake/rawsockConfig.cmake
   "${CMAKE_CURRENT_BINARY_DIR}/rawsockConfigVersion.cmake"
   DESTINATION "${config_dir}")

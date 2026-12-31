@@ -30,10 +30,10 @@ extern "C" {
 
 /* ───────────────  Version  ─────────────── */
 #define RAWSOCK_VERSION_MAJOR  0
-#define RAWSOCK_VERSION_MINOR  3
+#define RAWSOCK_VERSION_MINOR  4
 #define RAWSOCK_VERSION_PATCH  0
-#define RAWSOCK_VERSION_STRING "0.3.0"
-/* Monotonic integer form: 0.3.0 -> 300 */
+#define RAWSOCK_VERSION_STRING "0.4.0"
+/* Monotonic integer form: 0.4.0 -> 400 */
 #define RAWSOCK_VERSION \
     (RAWSOCK_VERSION_MAJOR * 10000 + RAWSOCK_VERSION_MINOR * 100 + RAWSOCK_VERSION_PATCH)
 
@@ -212,6 +212,52 @@ int rawsock_parse_ip6(const void* data, size_t len, rawsock_ip6_t* out,
 int rawsock_parse_tcp (const void* data, size_t len, rawsock_tcp_t* out);
 int rawsock_parse_udp (const void* data, size_t len, rawsock_udp_t* out);
 int rawsock_parse_icmp(const void* data, size_t len, rawsock_icmp_t* out);
+
+/* ───────────────  IPv6 extension-header chain  ─────────────── */
+/* Next-header values of the IPv6 extension headers this library knows about.
+ * Spelled out locally so the walker does not depend on which of them a given
+ * platform's <netinet/in.h> happens to define. */
+#define RAWSOCK_IP6_EXT_HOPBYHOP   0    /* Hop-by-Hop Options              */
+#define RAWSOCK_IP6_EXT_ROUTING    43   /* Routing                        */
+#define RAWSOCK_IP6_EXT_FRAGMENT   44   /* Fragment                       */
+#define RAWSOCK_IP6_EXT_ESP        50   /* Encapsulating Security Payload */
+#define RAWSOCK_IP6_EXT_AH         51   /* Authentication Header          */
+#define RAWSOCK_IP6_EXT_DSTOPTS    60   /* Destination Options            */
+#define RAWSOCK_IP6_EXT_MOBILITY   135  /* Mobility                       */
+#define RAWSOCK_IP6_EXT_HIP        139  /* Host Identity Protocol         */
+#define RAWSOCK_IP6_EXT_SHIM6      140  /* Shim6                          */
+
+/* Upper bound on how many extension headers rawsock_parse_ip6_ext() will skip.
+ * A longer chain is rejected instead of being walked. */
+#define RAWSOCK_IP6_EXT_MAX  8
+
+/* Walks the next-header chain of an IPv6 packet, starting at its base header.
+ *
+ * Hop-by-Hop, Routing, Destination Options, Authentication and Fragment
+ * headers are skipped; the first next-header value that is not an extension
+ * header is reported as the upper-layer protocol. A packet that carries no
+ * extension header yields exactly what rawsock_parse_ip6() yields.
+ *
+ * On success returns 0 and fills whichever outputs are non-NULL:
+ *   out          the IPv6 base header
+ *   proto        the upper-layer protocol number
+ *   payload      first byte of the upper-layer header
+ *   payload_len  bytes available from *payload to the end of data
+ * Every output is left untouched when the call fails.
+ *
+ * Returns -1, never reading past data + len, when:
+ *   - data is NULL, shorter than an IPv6 base header, or not version 6;
+ *   - an extension header declares a zero length field (an illegal length:
+ *     such a header is rejected rather than trusted), or one that runs past
+ *     the end of the buffer;
+ *   - the buffer ends inside an extension header (truncated packet);
+ *   - the chain holds an extension header that cannot be walked safely
+ *     (ESP, Mobility, HIP, Shim6) or a fragment other than the first one,
+ *     whose payload does not start with an upper-layer header;
+ *   - the chain is longer than RAWSOCK_IP6_EXT_MAX. */
+int rawsock_parse_ip6_ext(const void* data, size_t len, rawsock_ip6_t* out,
+                          uint8_t* proto, const void** payload,
+                          size_t* payload_len);
 
 uint16_t rawsock_cksum(const void* data, size_t len);
 uint16_t rawsock_cksum_pseudo(const void* src, const void* dst,
@@ -598,6 +644,81 @@ int rawsock_parse_ip6(const void* data, size_t len, rawsock_ip6_t* out,
     return 0;
 }
 
+/* ─── IPv6 extension-header chain ─── */
+/* Classifies one next-header value against the bytes that follow it.
+ *   >0  extension header that can be skipped, *hdr_len holds its size in bytes
+ *    0  not an extension header — this is the upper-layer protocol
+ *   -1  recognised-but-unsupported header, illegal length, or truncation */
+static int rawsock_ip6_ext_step(uint8_t nh, const uint8_t* p, size_t avail,
+                                size_t* hdr_len)
+{
+    switch (nh) {
+        case RAWSOCK_IP6_EXT_HOPBYHOP:
+        case RAWSOCK_IP6_EXT_ROUTING:
+        case RAWSOCK_IP6_EXT_DSTOPTS:
+            if (avail < 2) return -1;              /* truncated: no length byte */
+            if (p[1] == 0) return -1;              /* illegal length: zero      */
+            *hdr_len = ((size_t)p[1] + 1u) * 8u;   /* RFC 8200: (n + 1) * 8     */
+            if (*hdr_len > avail) return -1;       /* runs past the buffer      */
+            return 1;
+        case RAWSOCK_IP6_EXT_AH:
+            if (avail < 2) return -1;
+            if (p[1] == 0) return -1;
+            *hdr_len = ((size_t)p[1] + 2u) * 4u;   /* RFC 4302: (n + 2) * 4     */
+            if (*hdr_len > avail) return -1;
+            return 1;
+        case RAWSOCK_IP6_EXT_FRAGMENT:
+            if (avail < 8) return -1;              /* fixed-size header         */
+            /* The fragment offset occupies the top 13 bits of bytes 2..3. Only
+             * the first fragment carries the upper-layer header. */
+            if ((((unsigned)p[2] << 8) | (unsigned)p[3]) & 0xFFF8u) return -1;
+            *hdr_len = 8;
+            return 1;
+        case RAWSOCK_IP6_EXT_ESP:
+        case RAWSOCK_IP6_EXT_MOBILITY:
+        case RAWSOCK_IP6_EXT_HIP:
+        case RAWSOCK_IP6_EXT_SHIM6:
+            return -1;                             /* cannot be walked safely   */
+        default:
+            return 0;                              /* upper-layer protocol      */
+    }
+}
+
+int rawsock_parse_ip6_ext(const void* data, size_t len, rawsock_ip6_t* out,
+                          uint8_t* proto, const void** payload,
+                          size_t* payload_len)
+{
+    rawsock_ip6_t ip6;
+    const uint8_t* base = (const uint8_t*)data;
+    uint8_t nh;
+    size_t off;
+    unsigned skipped = 0;
+
+    if (!data || len < RAWSOCK_IP6_HLEN) return -1;
+    if ((base[0] >> 4) != 6) return -1;
+    if (rawsock_parse_ip6(data, len, &ip6, NULL, NULL) != 0) return -1;
+
+    nh  = ip6.next_header;
+    off = RAWSOCK_IP6_HLEN;
+    /* Bounded: at most RAWSOCK_IP6_EXT_MAX headers are skipped, and every skip
+     * consumes at least 8 bytes, so the walk always terminates. */
+    for (;;) {
+        size_t hdr_len = 0;
+        int step = rawsock_ip6_ext_step(nh, base + off, len - off, &hdr_len);
+        if (step < 0) return -1;
+        if (step == 0) break;
+        if (++skipped > RAWSOCK_IP6_EXT_MAX) return -1;  /* chain too long */
+        nh = base[off];                                 /* next header of this one */
+        off += hdr_len;
+    }
+
+    if (out) *out = ip6;
+    if (proto) *proto = nh;
+    if (payload) *payload = base + off;
+    if (payload_len) *payload_len = len - off;
+    return 0;
+}
+
 int rawsock_parse_tcp(const void* data, size_t len, rawsock_tcp_t* out)
 {
     if (!data || len < RAWSOCK_TCP_HLEN || !out) return -1;
@@ -751,24 +872,35 @@ ssize_t rawsock_recv_auto(rawsock_t* s, void* buf, size_t len,
             } else if (ver == 6 && (size_t)n >= RAWSOCK_IP6_HLEN) {
                 rawsock_ip6_t ip6; const void* l4; size_t l4_len;
                 if (rawsock_parse_ip6(buf, n, &ip6, &l4, &l4_len) == 0) {
+                    uint8_t proto = ip6.next_header;
+                    const void* up = l4; size_t up_len = l4_len;
                     info->ip_ver = 6; info->protocol = ip6.next_header;
                     inet_ntop(AF_INET6, ip6.src, info->src_ip, sizeof(info->src_ip));
                     inet_ntop(AF_INET6, ip6.dst, info->dst_ip, sizeof(info->dst_ip));
-                    if (ip6.next_header == IPPROTO_TCP && l4_len >= RAWSOCK_TCP_HLEN) {
-                        if (rawsock_parse_tcp(l4, l4_len, &info->l4.tcp) == 0) {
-                            info->l4_parsed = 1;
-                            info->src_port = info->l4.tcp.src_port;
-                            info->dst_port = info->l4.tcp.dst_port;
+                    /* Skip any extension headers. Without them this reports the
+                     * very same protocol and payload as rawsock_parse_ip6(), so
+                     * plain IPv6 packets are parsed exactly as before. A chain
+                     * that cannot be walked leaves protocol at the base header's
+                     * next header and the L4 header unparsed. */
+                    if (rawsock_parse_ip6_ext(buf, (size_t)n, NULL, &proto,
+                                              &up, &up_len) == 0) {
+                        info->protocol = proto;
+                        if (proto == IPPROTO_TCP && up_len >= RAWSOCK_TCP_HLEN) {
+                            if (rawsock_parse_tcp(up, up_len, &info->l4.tcp) == 0) {
+                                info->l4_parsed = 1;
+                                info->src_port = info->l4.tcp.src_port;
+                                info->dst_port = info->l4.tcp.dst_port;
+                            }
+                        } else if (proto == IPPROTO_UDP && up_len >= RAWSOCK_UDP_HLEN) {
+                            if (rawsock_parse_udp(up, up_len, &info->l4.udp) == 0) {
+                                info->l4_parsed = 1;
+                                info->src_port = info->l4.udp.src_port;
+                                info->dst_port = info->l4.udp.dst_port;
+                            }
+                        } else if (proto == IPPROTO_ICMPV6 && up_len >= RAWSOCK_ICMP_HLEN) {
+                            if (rawsock_parse_icmp(up, up_len, &info->l4.icmp) == 0)
+                                info->l4_parsed = 1;
                         }
-                    } else if (ip6.next_header == IPPROTO_UDP && l4_len >= RAWSOCK_UDP_HLEN) {
-                        if (rawsock_parse_udp(l4, l4_len, &info->l4.udp) == 0) {
-                            info->l4_parsed = 1;
-                            info->src_port = info->l4.udp.src_port;
-                            info->dst_port = info->l4.udp.dst_port;
-                        }
-                    } else if (ip6.next_header == IPPROTO_ICMPV6 && l4_len >= RAWSOCK_ICMP_HLEN) {
-                        if (rawsock_parse_icmp(l4, l4_len, &info->l4.icmp) == 0)
-                            info->l4_parsed = 1;
                     }
                 }
             }
