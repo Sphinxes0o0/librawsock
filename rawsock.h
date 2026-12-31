@@ -639,8 +639,12 @@ int rawsock_parse_icmp(const void* data, size_t len, rawsock_icmp_t* out)
 }
 
 /* ─── Checksums ─── */
+/* len == 0 yields 0xffff for any data pointer. A NULL data pointer returns 0,
+ * matching rawsock_cksum_pseudo(), so no NULL arithmetic is performed. */
 uint16_t rawsock_cksum(const void* data, size_t len)
 {
+    if (!len) return 0xffff;
+    if (!data) return 0;
     const uint8_t* buf = (const uint8_t*)data;
     uint32_t sum = 0;
     while (len > 1) {

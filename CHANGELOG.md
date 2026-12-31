@@ -8,6 +8,7 @@
 - Expanded CI to cover C++11, documentation snippets, installation, ASan and UBSan.
 - Fixed error reporting during socket setup and support for strict C builds where the monotonic clock API is hidden.
 - Fixed handling of independent optional payload outputs and validated address widths in the pseudo-header checksum helper.
+- `rawsock_cksum(NULL, len)` with a non-zero length now returns `0` instead of dereferencing the pointer. A zero length still returns `0xffff`.
 
 ### Migration
 

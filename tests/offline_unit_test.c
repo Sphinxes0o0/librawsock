@@ -199,6 +199,9 @@ static void test_cksum_edge_cases(void) {
     uint16_t csum_empty = rawsock_cksum(NULL, 0);
     assert(csum_empty == 0xffff);
 
+    // A NULL buffer with a non-zero length is rejected without dereferencing.
+    assert(rawsock_cksum(NULL, 3) == 0);
+
     // Single byte
     static const uint8_t single[] = {0x01};
     uint16_t csum_single = rawsock_cksum(single, sizeof(single));

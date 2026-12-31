@@ -50,7 +50,7 @@ static void w_bytes(pcap_w_t* w, const void* p, size_t n)
         fprintf(stderr, "test fixture overflow\n");
         exit(2);
     }
-    memcpy(w->b + w->n, p, n);
+    if (n) memcpy(w->b + w->n, p, n);
     w->n += n;
 }
 
