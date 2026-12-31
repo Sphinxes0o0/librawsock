@@ -17,6 +17,35 @@ static void test_invalid_open_sets_global_error(void) {
     assert(rawsock_last_errno(NULL) == EINVAL);
 }
 
+static int timeout_enabled(int fd, int option) {
+    struct timeval tv = {0, 0};
+    socklen_t len = sizeof(tv);
+    assert(getsockopt(fd, SOL_SOCKET, option, &tv, &len) == 0);
+    return tv.tv_sec != 0 || tv.tv_usec != 0;
+}
+
+static void test_timeout_updates(void) {
+    assert(rawsock_set_timeout(NULL, 0, 0) == -1);
+    assert(rawsock_last_err(NULL) == RSE_INVAL);
+    assert(rawsock_last_errno(NULL) == EINVAL);
+    rawsock_t s = {0};
+    s.fd = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(s.fd >= 0);
+    assert(rawsock_set_timeout(&s, 1000, 1000) == 0);
+    assert(timeout_enabled(s.fd, SO_RCVTIMEO));
+    assert(timeout_enabled(s.fd, SO_SNDTIMEO));
+    assert(rawsock_set_timeout(&s, 0, -1) == 0);
+    assert(!timeout_enabled(s.fd, SO_RCVTIMEO));
+    assert(timeout_enabled(s.fd, SO_SNDTIMEO));
+    assert(rawsock_set_timeout(&s, -1, 0) == 0);
+    assert(!timeout_enabled(s.fd, SO_SNDTIMEO));
+    close(s.fd);
+    s.fd = -1;
+    assert(rawsock_set_timeout(&s, 1, -1) == -1);
+    assert(rawsock_last_err(&s) == RSE_SYS);
+    assert(rawsock_last_errno(&s) == EBADF);
+}
+
 static void test_addr_helpers(void) {
     uint8_t v4[4];
     uint8_t v6[16];
@@ -32,6 +61,25 @@ static void test_addr_helpers(void) {
     assert(rawsock_ntop(v6, AF_INET6, out6, sizeof(out6)) == 0);
     assert(rawsock_pton(out6, AF_INET6, v6_roundtrip, sizeof(v6_roundtrip)) == 0);
     assert(memcmp(v6, v6_roundtrip, sizeof(v6)) == 0);
+}
+
+/* Reproducible address round trips, including compressed runs of IPv6 zeros. */
+static void test_address_roundtrips(void) {
+    uint32_t seed = 42;
+    uint8_t original[16], restored[16];
+    char text[INET6_ADDRSTRLEN];
+    for (unsigned i = 0; i < 1024; ++i) {
+        const int family = (i % 2) ? AF_INET6 : AF_INET;
+        const size_t width = family == AF_INET6 ? 16 : 4;
+        for (size_t j = 0; j < width; ++j) {
+            seed = seed * 1664525u + 1013904223u;
+            original[j] = (uint8_t)(seed >> 24);
+        }
+        if (family == AF_INET6) memset(original, 0, 2 * ((i / 2) % 9));
+        assert(rawsock_ntop(original, family, text, sizeof text) == 0);
+        assert(rawsock_pton(text, family, restored, width) == 0);
+        assert(memcmp(original, restored, width) == 0);
+    }
 }
 
 static void test_parse_ip4_and_l4(void) {
@@ -87,7 +135,8 @@ static void test_checksums(void) {
     uint8_t src[4] = {192, 168, 1, 10};
     uint8_t dst[4] = {8, 8, 8, 8};
     uint16_t pseudo = rawsock_cksum_pseudo(src, dst, 4, IPPROTO_UDP, data, sizeof(data));
-    assert(pseudo != 0);
+    assert(pseudo == 0x5031);
+    assert(rawsock_cksum_pseudo(src, dst, 3, IPPROTO_UDP, data, sizeof(data)) == 0);
 }
 
 static void test_parse_ip6(void) {
@@ -111,7 +160,14 @@ static void test_parse_ip6(void) {
     assert(ip6.hop_limit == 64);
     assert(memcmp(ip6.src, "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01", 16) == 0);
     assert(memcmp(ip6.dst, "\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02", 16) == 0);
-    (void)l4; (void)l4_len;
+    // The declared payload differs from the bytes actually available.
+    assert(l4 == pkt + sizeof(pkt) && l4_len == 0);
+    uint8_t complete[RAWSOCK_IP6_HLEN + 40] = {0};
+    memcpy(complete, pkt, sizeof(pkt));
+    assert(rawsock_parse_ip6(complete, sizeof(complete), &ip6, NULL, &l4_len) == 0);
+    assert(l4_len == 40);
+    assert(rawsock_parse_ip6(complete, sizeof(complete), &ip6, &l4, NULL) == 0);
+    assert(l4 == complete + RAWSOCK_IP6_HLEN);
 }
 
 static void test_parse_truncated_headers(void) {
@@ -141,23 +197,26 @@ static void test_parse_ip6_truncated(void) {
 static void test_cksum_edge_cases(void) {
     // Empty data
     uint16_t csum_empty = rawsock_cksum(NULL, 0);
-    (void)csum_empty;  // just ensure it doesn't crash
+    assert(csum_empty == 0xffff);
+
+    // A NULL buffer with a non-zero length is rejected without dereferencing.
+    assert(rawsock_cksum(NULL, 3) == 0);
 
     // Single byte
     static const uint8_t single[] = {0x01};
     uint16_t csum_single = rawsock_cksum(single, sizeof(single));
-    assert(csum_single != 0);  // should be non-zero
+    assert(csum_single == 0xfeff);
 
     // Odd length (3 bytes)
     static const uint8_t triple[] = {0x01, 0x02, 0x03};
     uint16_t csum_triple = rawsock_cksum(triple, sizeof(triple));
-    assert(csum_triple != 0);
+    assert(csum_triple == 0xfbfd);
 
     // Pseudo header with IPv6 addresses
     static const uint8_t src6[16] = {0};
     static const uint8_t dst6[16] = {0};
     uint16_t pseudo6 = rawsock_cksum_pseudo(src6, dst6, 16, IPPROTO_TCP, src6, 16);
-    assert(pseudo6 != 0);
+    assert(pseudo6 == 0xffe9);
 }
 
 static void test_pton_invalid(void) {
@@ -172,7 +231,9 @@ static void test_pton_invalid(void) {
 
 int main(void) {
     test_invalid_open_sets_global_error();
+    test_timeout_updates();
     test_addr_helpers();
+    test_address_roundtrips();
     test_parse_ip4_and_l4();
     test_checksums();
     test_parse_ip6();

@@ -3,8 +3,8 @@
  * @brief C++ Header-Only Wrapper for RawSock
  *
  * Usage:
+ *   #define RAWSOCK_IMPLEMENTATION  // in exactly one C or C++ source file
  *   #include "rawsock.hpp"
- *   // No need to define RAWSOCK_IMPLEMENTATION — the .c file that has it
  *
  * Compile:
  *   g++ -std=c++11 -o myprogram myprogram.cpp
@@ -65,7 +65,7 @@ public:
         if (!s_) throw error(last_err(), last_errno());
     }
 
-    /// Open with default config (IPv4, all protocols)
+    /// Open with default config (IPv4, IPPROTO_RAW)
     static socket open() { return socket(RAWSOCK_CFG_DEFAULT); }
 
     /// Open IPv4 socket for specific protocol
@@ -148,6 +148,19 @@ public:
     rawsock_err_t last_err() const { return rawsock_last_err(s_); }
     int last_errno() const { return rawsock_last_errno(s_); }
 
+    /// Snapshot of the per-handle I/O counters (all zero while the socket is closed)
+    rawsock_stats_t stats() const noexcept {
+        rawsock_stats_t st;
+        std::memset(&st, 0, sizeof(st));
+        if (s_) rawsock_stats_snapshot(s_, &st);
+        return st;
+    }
+
+    /// Zero the per-handle I/O counters (no-op while the socket is closed)
+    void reset_stats() noexcept {
+        if (s_) rawsock_stats_reset(s_);
+    }
+
 private:
     rawsock_t* s_;
 };
@@ -155,6 +168,9 @@ private:
 // ─── Utility ─────────────────────────────────────────────────────────────────
 
 inline bool has_caps() noexcept { return rawsock_has_caps(); }
+
+/// Library version as "MAJOR.MINOR.PATCH"
+inline const char* version() noexcept { return rawsock_version(); }
 
 /// Parse IPv4 header (throws on failure)
 inline void parse_ip4(const void* data, size_t len, rawsock_ip4_t& out,
